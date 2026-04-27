@@ -5,12 +5,13 @@
 <title>SBSニュース軽量ビューア</title>
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <style>
-/* ===== ダークテーマ ===== */
-body {
+html, body {
   margin: 0;
+  padding: 0;
   background: #111;
   color: #eee;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  overscroll-behavior-y: none;
 }
 header {
   position: sticky;
@@ -18,7 +19,7 @@ header {
   background: #000;
   padding: 8px;
   border-bottom: 1px solid #333;
-  z-index: 100;
+  z-index: 1000;
 }
 h1 { font-size: 16px; margin: 0 0 6px 0; }
 button, select {
@@ -29,6 +30,7 @@ button, select {
   border-radius: 4px;
 }
 button:hover { background: #444; }
+button:disabled { opacity: 0.4; }
 .timer {
   font-family: monospace;
   padding: 3px 6px;
@@ -49,7 +51,11 @@ main { padding: 10px; max-width: 900px; margin: auto; }
 .article-body { white-space: pre-wrap; line-height: 1.6; }
 .article img { width: 100%; border-radius: 6px; margin-bottom: 6px; }
 .no-image { font-size: 12px; color: #777; margin-bottom: 6px; }
-.highlight-reading { outline: 2px solid #ffd54f; }
+.highlight-article { outline: 2px solid #ffd54f; }
+.segment-highlight {
+  background: #ffeb3b;
+  color: #000;
+}
 .floating-buttons {
   position: fixed;
   right: 10px;
@@ -57,11 +63,28 @@ main { padding: 10px; max-width: 900px; margin: auto; }
   display: flex;
   flex-direction: column;
   gap: 6px;
+  z-index: 900;
 }
 .floating-buttons button {
   border-radius: 999px;
   padding: 6px 10px;
   background: rgba(0,0,0,0.7);
+}
+.controls-row {
+  display:flex;
+  gap:6px;
+  flex-wrap:wrap;
+  align-items:center;
+}
+.small-label {
+  font-size: 11px;
+  color:#aaa;
+}
+.read-nav {
+  display:flex;
+  gap:6px;
+  flex-wrap:wrap;
+  margin-top:4px;
 }
 </style>
 </head>
@@ -69,7 +92,7 @@ main { padding: 10px; max-width: 900px; margin: auto; }
 
 <header>
   <h1>SBSニュース軽量ビューア</h1>
-  <div style="display:flex; gap:6px; flex-wrap:wrap;">
+  <div class="controls-row">
     <span class="timer" id="timer">00:00:00</span>
     <button id="reloadBtn">再取得</button>
     <select id="sortSelect">
@@ -77,8 +100,16 @@ main { padding: 10px; max-width: 900px; margin: auto; }
       <option value="asc">古い順</option>
     </select>
     <select id="rateSelect"></select>
-    <button id="readAllBtn">全記事読み上げ</button>
+    <select id="voiceSelect"></select>
+    <button id="readAllBtn">全記事再生</button>
+    <button id="playPauseBtn">一時停止</button>
     <button id="stopReadBtn">停止</button>
+    <button id="prevArticleBtn">前の記事</button>
+    <button id="nextArticleBtn">次の記事</button>
+  </div>
+  <div class="small-label">
+    ・速度/音声変更はその記事の先頭から新しい設定で再読み上げ<br>
+    ・再生/一時停止は止めた位置から再開
   </div>
 </header>
 
@@ -95,23 +126,19 @@ main { padding: 10px; max-width: 900px; margin: auto; }
 </div>
 
 <script>
-/* ============================================================
-   設定
-============================================================ */
+/* ===================== 設定 ===================== */
 const BASE_URL = "https://newsdig.tbs.co.jp/list/sbs/latest";
 const MAX_PAGE = 5;
 
-// ★ あなたの Cloudflare Workers プロキシ URL をここに入れる
+// ★ここをあなたの Cloudflare Workers プロキシURLに変更
 const PROXY = "https://sbs-proxy.little-jr0501-cloudflare.workers.dev?url=";
 
-const SPEECH_RATES = [
-  0.25,0.5,0.75,1.0,1.25,1.5,1.75,2.0,2.25,2.5,2.75,3.0
-];
+// 0.25〜3.0 を 0.25刻み
+const SPEECH_RATES = [];
+for (let r=0.25; r<=3.0+1e-9; r+=0.25) SPEECH_RATES.push(parseFloat(r.toFixed(2)));
 const DEFAULT_RATE = 1.25;
 
-/* ============================================================
-   状態
-============================================================ */
+/* ===================== 状態 ===================== */
 let articles = [];
 let isFetching = false;
 
@@ -120,19 +147,27 @@ let timerStart = null;
 let timerInterval = null;
 
 // 読み上げ
-let synth = window.speechSynthesis;
+let synth = ("speechSynthesis" in window) ? window.speechSynthesis : null;
 let currentUtterance = null;
 let readingAll = false;
-let readingQueue = [];
+let readingQueue = [];   // 残りの記事ID
 let readingArticleId = null;
+let isPaused = false;
+let currentText = "";
+let currentSegments = [];
+let currentSegmentIndex = 0;
 
-// 自動スクロール
-let autoScroll = false;
+// 自動スクロール（3段階）
+let autoScrollLevel = 0; // 0:OFF, 1:低速, 2:倍速
 let autoScrollInterval = null;
 
-/* ============================================================
-   DOM
-============================================================ */
+// 音声リスト
+let availableVoices = [];
+let currentVoice = null;
+let currentRate = DEFAULT_RATE;
+let userSelectedVoice = false; // ユーザーが一度でも選択したか
+
+/* ===================== DOM ===================== */
 const timerEl = document.getElementById("timer");
 const statusEl = document.getElementById("status");
 const articlesEl = document.getElementById("articles");
@@ -140,25 +175,17 @@ const articleCountEl = document.getElementById("articleCount");
 const reloadBtn = document.getElementById("reloadBtn");
 const sortSelect = document.getElementById("sortSelect");
 const rateSelect = document.getElementById("rateSelect");
+const voiceSelect = document.getElementById("voiceSelect");
 const readAllBtn = document.getElementById("readAllBtn");
 const stopReadBtn = document.getElementById("stopReadBtn");
+const playPauseBtn = document.getElementById("playPauseBtn");
+const prevArticleBtn = document.getElementById("prevArticleBtn");
+const nextArticleBtn = document.getElementById("nextArticleBtn");
 const scrollTopBtn = document.getElementById("scrollTopBtn");
 const scrollBottomBtn = document.getElementById("scrollBottomBtn");
 const autoScrollToggle = document.getElementById("autoScrollToggle");
 
-/* ============================================================
-   初期化
-============================================================ */
-function initRateSelect() {
-  SPEECH_RATES.forEach(r => {
-    const opt = document.createElement("option");
-    opt.value = r;
-    opt.textContent = `速度 x${r}`;
-    if (r === DEFAULT_RATE) opt.selected = true;
-    rateSelect.appendChild(opt);
-  });
-}
-
+/* ===================== タイマー ===================== */
 function startTimer() {
   timerStart = Date.now();
   if (timerInterval) clearInterval(timerInterval);
@@ -170,34 +197,140 @@ function startTimer() {
     timerEl.textContent = `${h}:${m}:${s}`;
   }, 250);
 }
+function stopTimer() {
+  if (timerInterval) clearInterval(timerInterval);
+  timerInterval = null;
+}
 
+/* ===================== 共通 ===================== */
 function setStatus(msg) {
   statusEl.textContent = msg;
 }
-
 function updateArticleCount() {
   articleCountEl.textContent = `記事: ${articles.length}件`;
 }
 
-/* ============================================================
-   スクロール
-============================================================ */
+/* ===================== スクロール ===================== */
 scrollTopBtn.onclick = () => window.scrollTo({top:0,behavior:"smooth"});
 scrollBottomBtn.onclick = () => window.scrollTo({top:document.body.scrollHeight,behavior:"smooth"});
 
-autoScrollToggle.onclick = () => {
-  autoScroll = !autoScroll;
-  autoScrollToggle.textContent = `自動スクロール ${autoScroll?"ON":"OFF"}`;
-  if (autoScroll) {
-    autoScrollInterval = setInterval(()=>window.scrollBy(0,1),30);
-  } else {
+function updateAutoScroll() {
+  if (autoScrollInterval) {
     clearInterval(autoScrollInterval);
+    autoScrollInterval = null;
   }
+  if (autoScrollLevel === 0) {
+    autoScrollToggle.textContent = "自動スクロール OFF";
+    return;
+  }
+  const speed = autoScrollLevel === 1 ? 1 : 2; // px/step
+  autoScrollToggle.textContent = `自動スクロール x${autoScrollLevel}`;
+  autoScrollInterval = setInterval(()=>window.scrollBy(0,speed),30);
+}
+
+autoScrollToggle.onclick = () => {
+  autoScrollLevel = (autoScrollLevel + 1) % 3; // 0→1→2→0
+  updateAutoScroll();
 };
 
-/* ============================================================
-   スクレイピング
-============================================================ */
+/* ===================== 音声・速度 ===================== */
+function initRateSelect() {
+  SPEECH_RATES.forEach(r => {
+    const opt = document.createElement("option");
+    opt.value = r;
+    opt.textContent = `速度 x${r}`;
+    if (r === DEFAULT_RATE) opt.selected = true;
+    rateSelect.appendChild(opt);
+  });
+  currentRate = DEFAULT_RATE;
+}
+
+function chooseDefaultVoice(voices) {
+  // 日本語優先
+  const jaVoices = voices.filter(v => v.lang && v.lang.startsWith("ja"));
+  const list = jaVoices.length ? jaVoices : voices;
+
+  // Siri 女性 拡張 を優先
+  let bestIndex = 0;
+  for (let i=0;i<list.length;i++) {
+    const name = list[i].name.toLowerCase();
+    if (name.includes("siri") &&
+        (name.includes("female") || name.includes("女性")) &&
+        (name.includes("enhanced") || name.includes("拡張"))) {
+      bestIndex = i;
+      break;
+    }
+  }
+  return { list, index: bestIndex };
+}
+
+function loadVoices() {
+  if (!synth) return;
+  const voices = synth.getVoices();
+  if (!voices || voices.length === 0) return;
+
+  const { list, index } = chooseDefaultVoice(voices);
+  availableVoices = list;
+
+  // すでにユーザーが選択済みなら上書きしない
+  if (userSelectedVoice && currentVoice) {
+    // voiceSelect の中身だけ更新
+    voiceSelect.innerHTML = "";
+    availableVoices.forEach((v, idx) => {
+      const opt = document.createElement("option");
+      opt.value = idx;
+      opt.textContent = `${v.name} (${v.lang})`;
+      voiceSelect.appendChild(opt);
+    });
+    // 近い名前のものを選び直す
+    const idx = availableVoices.findIndex(v => v.name === currentVoice.name && v.lang === currentVoice.lang);
+    voiceSelect.selectedIndex = idx >= 0 ? idx : 0;
+    return;
+  }
+
+  voiceSelect.innerHTML = "";
+  availableVoices.forEach((v, idx) => {
+    const opt = document.createElement("option");
+    opt.value = idx;
+    opt.textContent = `${v.name} (${v.lang})`;
+    voiceSelect.appendChild(opt);
+  });
+
+  const defaultIndex = index;
+  voiceSelect.selectedIndex = defaultIndex;
+  currentVoice = availableVoices[defaultIndex];
+}
+
+if (synth) {
+  synth.onvoiceschanged = () => {
+    try { loadVoices(); } catch(e) {}
+  };
+}
+
+voiceSelect.addEventListener("change", () => {
+  if (!availableVoices.length) return;
+  const idx = parseInt(voiceSelect.value, 10);
+  if (!isNaN(idx) && availableVoices[idx]) {
+    currentVoice = availableVoices[idx];
+    userSelectedVoice = true;
+    setStatus(`音声を変更: ${currentVoice.name}`);
+    if (currentUtterance && readingArticleId) {
+      const a = articles.find(x=>x.id===readingArticleId);
+      if (a) speakArticle(a, true);
+    }
+  }
+});
+
+rateSelect.addEventListener("change", () => {
+  currentRate = parseFloat(rateSelect.value);
+  setStatus(`速度を変更: x${currentRate}`);
+  if (currentUtterance && readingArticleId) {
+    const a = articles.find(x=>x.id===readingArticleId);
+    if (a) speakArticle(a, true);
+  }
+});
+
+/* ===================== スクレイピング ===================== */
 async function fetchHtml(url) {
   const target = PROXY + encodeURIComponent(url);
   try {
@@ -215,47 +348,71 @@ function parseListPage(html) {
   const doc = new DOMParser().parseFromString(html, "text/html");
   const rows = doc.querySelectorAll(".m-article-row");
   const urls = [];
-
   rows.forEach(row => {
     const a = row.querySelector("a[href*='/articles/sbs/'][href*='display=1']");
     if (a) urls.push("https://newsdig.tbs.co.jp" + a.getAttribute("href"));
   });
-
   return urls;
 }
 
 /* 記事詳細ページ → 情報抽出 */
+let articleIndexCounter = 0;
+
+function toAbsoluteUrl(path) {
+  if (!path) return "";
+  if (path.startsWith("http")) return path;
+  if (path.startsWith("//")) return "https:" + path;
+  if (path.startsWith("/")) return "https://newsdig.tbs.co.jp" + path;
+  return "https://newsdig.tbs.co.jp" + (path.startsWith("./") ? path.slice(1) : "/" + path);
+}
+
+function extractVideoThumbnail(doc, html) {
+  // 1) .article-header-video__item の poster
+  const videoContainer = doc.querySelector(".article-header-video__item");
+  if (videoContainer) {
+    const poster = videoContainer.getAttribute("poster");
+    if (poster) return toAbsoluteUrl(poster);
+    const video = videoContainer.querySelector("video.vjs-tech");
+    if (video && video.getAttribute("poster")) {
+      return toAbsoluteUrl(video.getAttribute("poster"));
+    }
+    const posterDiv = videoContainer.querySelector(".vjs-poster");
+    if (posterDiv) {
+      const style = posterDiv.getAttribute("style") || "";
+      const m = style.match(/url\(["']?(.*?)["']?\)/);
+      if (m && m[1]) return toAbsoluteUrl(m[1]);
+    }
+  }
+
+  // 2) 正規表現で mwimgs/.../680w/img_*.jpg
+  const match = html.match(/https?:\/\/newsdig\.tbs\.co\.jp\/mwimgs\/[^"')]*\/680w\/img_[^"')]+\.jpg/);
+  if (match) return match[0];
+
+  return "";
+}
+
 function parseArticlePage(html, url) {
   const doc = new DOMParser().parseFromString(html, "text/html");
 
   const title = doc.querySelector(".article-header-title")?.textContent.trim() || "タイトル不明";
   const datetime = doc.querySelector(".article-header-time")?.textContent.trim() || "日時不明";
 
-  let imageUrl = "";
+  let imageUrl = extractVideoThumbnail(doc, html);
 
-  /* ① 動画サムネイル（vjs-tech 内の img_*.jpg） */
-  const videoTech = doc.querySelector(".vjs-tech");
-  if (videoTech) {
-    const htmlStr = videoTech.outerHTML;
-    const match = htmlStr.match(/https:\/\/newsdig\.tbs\.co\.jp\/mwimgs\/[^"]*\/680w\/img_[^"]+\.jpg/);
-    if (match) {
-      imageUrl = match[0];
-    }
-  }
-
-  /* ② 通常の画像 */
   if (!imageUrl) {
     const img = doc.querySelector(".u-center img");
-    if (img) imageUrl = img.src;
+    if (img) imageUrl = toAbsoluteUrl(img.src);
   }
 
-  const body = doc.querySelector(".article-body.ad_pc_article_body")?.textContent.trim() || "(本文なし)";
+  const body = doc.querySelector(".article-body")?.textContent.trim()
+             || doc.querySelector(".article-body.ad_pc_article_body")?.textContent.trim()
+             || "(本文なし)";
 
   return {
-    id: url + "-" + Date.now(),
+    id: url + "-" + Date.now() + "-" + Math.random().toString(16).slice(2),
+    idx: articleIndexCounter++,   // 取得順インデックス
     title,
     datetime,
-    dateObj: new Date(datetime),
     imageUrl,
     bodyText: body
   };
@@ -266,6 +423,7 @@ async function fetchAllPages() {
   if (isFetching) return;
   isFetching = true;
   articles = [];
+  articleIndexCounter = 0;
   articlesEl.innerHTML = "";
   updateArticleCount();
   startTimer();
@@ -286,7 +444,6 @@ async function fetchAllPages() {
   }
 
   articleUrls = [...new Set(articleUrls)];
-
   setStatus(`記事URL合計 ${articleUrls.length}件`);
 
   for (const url of articleUrls) {
@@ -296,8 +453,9 @@ async function fetchAllPages() {
     const art = parseArticlePage(html, url);
     articles.push(art);
 
+    // 取得順インデックスは保持しつつ、ソートしてから「新規分だけ append」
     sortArticles();
-    renderArticles();
+    appendArticleElement(art);
     updateArticleCount();
 
     setStatus(`記事追加: ${art.title}`);
@@ -308,83 +466,174 @@ async function fetchAllPages() {
   }
 
   setStatus("完了");
+  stopTimer();
   isFetching = false;
 }
 
-/* ============================================================
-   描画
-============================================================ */
+/* ===================== 描画 ===================== */
 function sortArticles() {
   const mode = sortSelect.value;
+  // 新しい順 = idx の大きい順（desc）
+  // 古い順 = idx の小さい順（asc）
   articles.sort((a,b)=>{
-    const da = a.dateObj?.getTime() || 0;
-    const db = b.dateObj?.getTime() || 0;
-    return mode==="asc" ? da-db : db-da;
+    return mode==="asc" ? a.idx - b.idx : b.idx - a.idx;
   });
 }
 
-function renderArticles() {
+function appendArticleElement(a) {
+  const div = document.createElement("div");
+  div.className = "article";
+  div.dataset.id = a.id;
+
+  if (readingArticleId === a.id) div.classList.add("highlight-article");
+
+  div.innerHTML = `
+    <div class="article-title">${a.title}</div>
+    <div class="article-meta">${a.datetime}</div>
+    ${a.imageUrl ? `<img src="${a.imageUrl}">` : `<div class="no-image">画像なし</div>`}
+    <div class="article-body" data-raw="${encodeURIComponent(a.bodyText)}">${a.bodyText}</div>
+    <div style="margin-top:6px; display:flex; gap:6px; flex-wrap:wrap;">
+      <button class="copyBtn">コピー</button>
+      <button class="readBtn">この記事を再生</button>
+    </div>
+  `;
+
+  div.querySelector(".copyBtn").onclick = ()=>{
+    navigator.clipboard.writeText(`${a.title}\n${a.datetime}\n\n${a.bodyText}`);
+    setStatus("コピーしました");
+  };
+
+  div.querySelector(".readBtn").onclick = ()=> startReadSingle(a.id);
+
+  articlesEl.appendChild(div);
+}
+
+function renderArticlesFull() {
   articlesEl.innerHTML = "";
-  articles.forEach(a=>{
-    const div = document.createElement("div");
-    div.className = "article";
-    div.dataset.id = a.id;
+  articles.forEach(a => appendArticleElement(a));
+}
 
-    if (readingArticleId === a.id) div.classList.add("highlight-reading");
+/* ===================== 読み上げ用ユーティリティ ===================== */
+function splitIntoSegments(text) {
+  const lines = text.split(/\r?\n/);
+  const segments = [];
+  lines.forEach(line => {
+    let tmp = line.split(/([。．！？!?\uFF01\uFF1F])/);
+    for (let i=0; i<tmp.length; i+=2) {
+      const base = tmp[i] || "";
+      const punct = tmp[i+1] || "";
+      const seg = (base + punct).trim();
+      if (seg) segments.push(seg);
+    }
+  });
+  if (segments.length === 0) segments.push(text);
+  return segments;
+}
 
-    div.innerHTML = `
-      <div class="article-title">${a.title}</div>
-      <div class="article-meta">${a.datetime}</div>
-      ${a.imageUrl ? `<img src="${a.imageUrl}">` : `<div class="no-image">画像なし</div>`}
-      <div class="article-body">${a.bodyText}</div>
-      <div style="margin-top:6px; display:flex; gap:6px;">
-        <button class="copyBtn">コピー</button>
-        <button class="readBtn">この記事を読み上げ</button>
-      </div>
-    `;
+function buildSegmentedHtml(segments, activeIndex) {
+  return segments.map((seg, idx) => {
+    if (idx === activeIndex) {
+      return `<span class="segment-highlight">${seg}</span>`;
+    } else {
+      return seg;
+    }
+  }).join("");
+}
 
-    div.querySelector(".copyBtn").onclick = ()=>{
-      navigator.clipboard.writeText(`${a.title}\n${a.datetime}\n\n${a.bodyText}`);
-      setStatus("コピーしました");
-    };
+function findSegmentIndexByCharIndex(segments, charIndex) {
+  let sum = 0;
+  for (let i=0; i<segments.length; i++) {
+    const len = segments[i].length;
+    if (charIndex < sum + len + 1) {
+      return i;
+    }
+    sum += len;
+  }
+  return segments.length - 1;
+}
 
-    div.querySelector(".readBtn").onclick = ()=> startReadSingle(a.id);
-
-    articlesEl.appendChild(div);
+/* ===================== 読み上げ制御 ===================== */
+function resetHighlightAll() {
+  document.querySelectorAll(".highlight-article").forEach(el=>el.classList.remove("highlight-article"));
+  document.querySelectorAll(".article-body").forEach(bodyEl=>{
+    const raw = decodeURIComponent(bodyEl.getAttribute("data-raw") || "");
+    if (raw) bodyEl.textContent = raw;
   });
 }
 
-/* ============================================================
-   読み上げ
-============================================================ */
 function stopReading() {
   readingAll = false;
   readingQueue = [];
   readingArticleId = null;
-  if (currentUtterance) synth.cancel();
+  isPaused = false;
+  currentText = "";
+  currentSegments = [];
+  currentSegmentIndex = 0;
+  if (currentUtterance && synth) synth.cancel();
   currentUtterance = null;
-  document.querySelectorAll(".highlight-reading").forEach(el=>el.classList.remove("highlight-reading"));
+  resetHighlightAll();
+  playPauseBtn.textContent = "一時停止";
 }
 
-function speakArticle(a, onEnd) {
-  const text = `${a.title}。${a.datetime}。${a.bodyText}`;
-  const rate = parseFloat(rateSelect.value);
+function speakArticle(article) {
+  if (!synth) {
+    setStatus("このブラウザは読み上げに対応していません");
+    return;
+  }
+
+  if (currentUtterance) synth.cancel();
+  resetHighlightAll();
+
+  readingArticleId = article.id;
+  isPaused = false;
+  playPauseBtn.textContent = "一時停止";
+
+  const articleEl = document.querySelector(`.article[data-id="${article.id}"]`);
+  if (!articleEl) return;
+
+  articleEl.classList.add("highlight-article");
+  const bodyEl = articleEl.querySelector(".article-body");
+  const rawText = decodeURIComponent(bodyEl.getAttribute("data-raw") || "");
+  const text = `${article.title}。${article.datetime}。${rawText || bodyEl.textContent}`;
+
+  currentText = text;
+  currentSegments = splitIntoSegments(text);
+  currentSegmentIndex = 0;
+
+  bodyEl.innerHTML = buildSegmentedHtml(currentSegments, currentSegmentIndex);
+  articleEl.scrollIntoView({behavior:"smooth", block:"center"});
 
   const utter = new SpeechSynthesisUtterance(text);
   utter.lang = "ja-JP";
-  utter.rate = rate;
+  utter.rate = currentRate;
+  if (currentVoice) utter.voice = currentVoice;
 
-  readingArticleId = a.id;
-  document.querySelectorAll(".highlight-reading").forEach(el=>el.classList.remove("highlight-reading"));
-  const el = document.querySelector(`.article[data-id="${a.id}"]`);
-  if (el) el.classList.add("highlight-reading");
+  utter.onboundary = (e) => {
+    if (e.charIndex != null) {
+      const idx = findSegmentIndexByCharIndex(currentSegments, e.charIndex);
+      currentSegmentIndex = idx;
+      bodyEl.innerHTML = buildSegmentedHtml(currentSegments, currentSegmentIndex);
+      if (autoScrollLevel > 0) {
+        articleEl.scrollIntoView({behavior:"smooth", block:"center"});
+      }
+    }
+  };
 
-  el?.scrollIntoView({behavior:"smooth",block:"center"});
+  utter.onend = () => {
+    currentUtterance = null;
+    currentText = "";
+    currentSegments = [];
+    currentSegmentIndex = 0;
+    articleEl.classList.remove("highlight-article");
+    const raw = decodeURIComponent(bodyEl.getAttribute("data-raw") || "");
+    bodyEl.textContent = raw || bodyEl.textContent;
 
-  utter.onend = ()=>{
-    readingArticleId = null;
-    document.querySelectorAll(".highlight-reading").forEach(el=>el.classList.remove("highlight-reading"));
-    onEnd && onEnd();
+    if (readingAll) {
+      dequeueNextArticle();
+    } else {
+      readingArticleId = null;
+      setStatus("読み上げ完了");
+    }
   };
 
   currentUtterance = utter;
@@ -392,47 +641,121 @@ function speakArticle(a, onEnd) {
 }
 
 function startReadSingle(id) {
-  stopReading();
+  readingAll = false;
+  readingQueue = [];
   const a = articles.find(x=>x.id===id);
   if (a) speakArticle(a);
 }
 
+function dequeueNextArticle() {
+  if (!readingAll) return;
+  const id = readingQueue.shift();
+  if (!id) {
+    readingAll = false;
+    readingArticleId = null;
+    setStatus("全記事の読み上げが完了しました");
+    return;
+  }
+  const a = articles.find(x=>x.id===id);
+  if (!a) {
+    dequeueNextArticle();
+    return;
+  }
+
+  if (!synth) return;
+  const notice = new SpeechSynthesisUtterance("次の記事です。");
+  notice.lang = "ja-JP";
+  notice.rate = currentRate;
+  if (currentVoice) notice.voice = currentVoice;
+  notice.onend = () => {
+    speakArticle(a);
+  };
+  synth.speak(notice);
+}
+
 function startReadAll() {
   if (!articles.length) return;
+  if (!synth) {
+    setStatus("このブラウザは読み上げに対応していません");
+    return;
+  }
   stopReading();
   readingAll = true;
   readingQueue = articles.map(a=>a.id);
-
-  const next = ()=>{
-    if (!readingAll) return;
-    const id = readingQueue.shift();
-    if (!id) {
-      readingAll = false;
-      setStatus("読み上げ完了");
-      return;
-    }
-    const a = articles.find(x=>x.id===id);
-    if (!a) return next();
-    speakArticle(a, next);
-  };
-
-  next();
+  dequeueNextArticle();
 }
 
-/* ============================================================
-   イベント
-============================================================ */
-reloadBtn.onclick = ()=>{ stopReading(); fetchAllPages(); };
-sortSelect.onchange = ()=>{ sortArticles(); renderArticles(); };
-readAllBtn.onclick = ()=> startReadAll();
-stopReadBtn.onclick = ()=> stopReading();
+/* 前/次の記事（全記事再生中） */
+function goToNextArticle() {
+  if (!readingAll || !articles.length) return;
+  if (!synth) return;
+  if (currentUtterance) synth.cancel();
+  currentUtterance = null;
 
-/* ============================================================
-   起動
-============================================================ */
+  if (readingArticleId) {
+    // 今読んでいる記事をスキップ扱いにして、次の記事へ
+    const idxInQueue = readingQueue.indexOf(readingArticleId);
+    if (idxInQueue >= 0) readingQueue.splice(idxInQueue,1);
+  }
+  dequeueNextArticle();
+}
+
+function goToPrevArticle() {
+  if (!readingAll || !articles.length) return;
+  if (!synth) return;
+  if (currentUtterance) synth.cancel();
+  currentUtterance = null;
+
+  if (!readingArticleId) return;
+  const currentIndex = articles.findIndex(a=>a.id===readingArticleId);
+  if (currentIndex <= 0) return;
+  const prevArticle = articles[currentIndex-1];
+
+  // キューを組み直す：prev から順に
+  readingQueue = articles.slice(currentIndex-1).map(a=>a.id);
+  dequeueNextArticle();
+}
+
+/* 再生 / 一時停止 */
+playPauseBtn.onclick = () => {
+  if (!synth || !currentUtterance) return;
+  if (!isPaused) {
+    synth.pause();
+    isPaused = true;
+    playPauseBtn.textContent = "再生";
+    setStatus("一時停止中");
+  } else {
+    synth.resume();
+    isPaused = false;
+    playPauseBtn.textContent = "一時停止";
+    setStatus("再生中");
+  }
+};
+
+stopReadBtn.onclick = () => {
+  stopReading();
+  setStatus("停止しました");
+};
+
+readAllBtn.onclick = ()=> startReadAll();
+nextArticleBtn.onclick = ()=> goToNextArticle();
+prevArticleBtn.onclick = ()=> goToPrevArticle();
+
+/* ===================== イベント ===================== */
+reloadBtn.onclick = ()=>{ stopReading(); fetchAllPages(); };
+sortSelect.onchange = ()=>{ sortArticles(); renderArticlesFull(); };
+
+/* ===================== 起動 ===================== */
 window.onload = ()=>{
   initRateSelect();
-  fetchAllPages(); // 自動開始
+  try {
+    if (synth) {
+      loadVoices(); // 初回ロード
+    } else {
+      voiceSelect.disabled = true;
+    }
+  } catch(e) {}
+  fetchAllPages();
 };
 </script>
 
